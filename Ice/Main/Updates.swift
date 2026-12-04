@@ -9,6 +9,18 @@ import SwiftUI
 /// Manager for app updates.
 @MainActor
 final class UpdatesManager: NSObject, ObservableObject {
+    /// A Boolean value that indicates whether this build has an update feed.
+    ///
+    /// The fork ships without one: upstream's feed would replace a macOS 27
+    /// build with upstream's release. Add `SUFeedURL` and `SUPublicEDKey` to
+    /// Info.plist to turn updates back on.
+    static let isConfigured: Bool = {
+        guard let feed = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String else {
+            return false
+        }
+        return !feed.isEmpty
+    }()
+
     /// A Boolean value that indicates whether the user can check for updates.
     @Published var canCheckForUpdates = false
 
@@ -55,6 +67,9 @@ final class UpdatesManager: NSObject, ObservableObject {
     /// Performs the initial setup of the manager.
     func performSetup(with appState: AppState) {
         self.appState = appState
+        guard Self.isConfigured else {
+            return
+        }
         _ = updaterController
         configureCancellables()
     }
@@ -69,6 +84,9 @@ final class UpdatesManager: NSObject, ObservableObject {
 
     /// Checks for app updates.
     @objc func checkForUpdates() {
+        guard Self.isConfigured else {
+            return
+        }
         #if DEBUG
         // Checking for updates hangs in debug mode.
         let alert = NSAlert()
