@@ -329,29 +329,136 @@ final class ItemImageStore27 {
     // MARK: Private
 
     private func captureStrip(displayID: CGDirectDisplayID, size: CGSize) async -> (CGImage, CGFloat)? {
-        do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
-                return nil
-            }
-            // Ice's own windows are left out of the capture. The camera and microphone indicator
-            // is drawn beside the items, so without this it was photographed as if it were one of
-            // them: two of the Ice Bar's tiles came back as an orange microphone.
-            let ownPID = ProcessInfo.processInfo.processIdentifier
-            let ownWindows = content.windows.filter { $0.owningApplication?.processID == ownPID }
-            let filter = SCContentFilter(display: display, excludingWindows: ownWindows)
-            let scale = CGFloat(filter.pointPixelScale)
-            let configuration = SCStreamConfiguration()
-            configuration.sourceRect = CGRect(origin: .zero, size: size)
-            configuration.width = Int(size.width * scale)
-            configuration.height = Int(size.height * scale)
-            configuration.showsCursor = false
-            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        switch await Self.screenshot(displayID: displayID, size: size, excludingPID: ownPID, timeout: Self.captureTimeout) {
+        case let .captured(image, scale):
             return (image, scale)
-        } catch {
+        case .noDisplay:
+            return nil
+        case let .failed(error):
             logger.error("Could not capture the menu bar: \(error, privacy: .public)")
             return nil
+        case .timedOut:
+            logger.error(
+                "The menu bar capture did not finish within \(Self.captureTimeout, privacy: .public), so it was given up"
+            )
+            return nil
+        case .busy:
+            logger.notice("Menu bar capture skipped: an earlier one has still not come back")
+            return nil
         }
+    }
+
+    /// How a screenshot handed to ``captureQueue`` ended.
+    private enum ScreenshotOutcome: @unchecked Sendable {
+        case captured(CGImage, CGFloat)
+        case noDisplay
+        case failed(any Error)
+        case timedOut
+        case busy
+    }
+
+    /// Where ScreenCaptureKit is called, so that a capture that hangs holds this queue's thread
+    /// and not the main one.
+    ///
+    /// ScreenCaptureKit sets a capture up on the thread that asks for it, before anything is
+    /// asynchronous, and part of that set-up asks coreaudiod for the default audio device. When
+    /// coreaudiod stops answering, so does the caller. Measured 2026-12-07 on macOS 27.2.1: Ice's
+    /// main thread sat in `CMAudioDeviceClockCreate` under `SCScreenshotManager` until coreaudiod
+    /// was restarted, and nothing in Ice answered a click in the meantime.
+    nonisolated private static let captureQueue = DispatchQueue(
+        label: "com.goodluckfordev.Ice.ItemImageStore27.capture",
+        qos: .userInitiated
+    )
+
+    /// Whether a screenshot handed to ``captureQueue`` has not come back yet. While one has not,
+    /// no other is started: it would only wait behind it, on a thread of its own.
+    nonisolated private static let screenshotInFlight = OSAllocatedUnfairLock(initialState: false)
+
+    /// How long Ice waits for a screenshot before giving up on it. One takes 260–290 ms
+    /// (measured 2026-09-16), so this is only ever reached by one that is stuck.
+    private static let captureTimeout = Duration.seconds(5)
+
+    /// Photographs a strip at the top of the display, off the main thread.
+    nonisolated private static func screenshot(
+        displayID: CGDirectDisplayID,
+        size: CGSize,
+        excludingPID ownPID: pid_t,
+        timeout: Duration
+    ) async -> ScreenshotOutcome {
+        let started = screenshotInFlight.withLock { inFlight in
+            guard !inFlight else {
+                return false
+            }
+            inFlight = true
+            return true
+        }
+        guard started else {
+            return .busy
+        }
+        let pending = OSAllocatedUnfairLock<CheckedContinuation<ScreenshotOutcome, Never>?>(initialState: nil)
+        // Whichever comes first, the capture or the timeout, answers the caller; the other
+        // finds nothing left to resume.
+        @Sendable func answer(_ outcome: ScreenshotOutcome) {
+            let continuation = pending.withLock { continuation in
+                defer { continuation = nil }
+                return continuation
+            }
+            continuation?.resume(returning: outcome)
+        }
+        // Only the capture itself clears the flag, so a capture that outlives the timeout keeps
+        // the next one from piling in behind it.
+        @Sendable func finish(_ outcome: ScreenshotOutcome) {
+            screenshotInFlight.withLock { $0 = false }
+            answer(outcome)
+        }
+        return await withCheckedContinuation { continuation in
+            pending.withLock { $0 = continuation }
+            captureQueue.async {
+                SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, error in
+                    guard let content else {
+                        finish(error.map { .failed($0) } ?? .noDisplay)
+                        return
+                    }
+                    guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
+                        finish(.noDisplay)
+                        return
+                    }
+                    // Ice's own windows are left out of the capture. The camera and microphone
+                    // indicator is drawn beside the items, so without this it was photographed as
+                    // if it were one of them: two of the Ice Bar's tiles came back as an orange
+                    // microphone.
+                    let ownWindows = content.windows.filter { $0.owningApplication?.processID == ownPID }
+                    let filter = SCContentFilter(display: display, excludingWindows: ownWindows)
+                    let scale = CGFloat(filter.pointPixelScale)
+                    let configuration = SCStreamConfiguration()
+                    configuration.sourceRect = CGRect(origin: .zero, size: size)
+                    configuration.width = Int(size.width * scale)
+                    configuration.height = Int(size.height * scale)
+                    configuration.showsCursor = false
+                    // The content arrives on ScreenCaptureKit's own queue; the capture is set up
+                    // back on this one, which is the thread a hang may keep.
+                    captureQueue.async {
+                        SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) { image, error in
+                            if let image {
+                                finish(.captured(image, scale))
+                            } else {
+                                finish(.failed(error ?? CaptureError.noImage))
+                            }
+                        }
+                    }
+                }
+            }
+            // Not on `captureQueue`: a capture stuck there would hold the timeout up behind it.
+            let seconds = Double(timeout.components.seconds) + Double(timeout.components.attoseconds) / 1e18
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + seconds) {
+                answer(.timedOut)
+            }
+        }
+    }
+
+    private enum CaptureError: Error {
+        case noImage
     }
 
     /// The colour glyphs are drawn in, which is the readable one on the flat background
