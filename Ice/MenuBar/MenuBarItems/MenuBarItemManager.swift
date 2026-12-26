@@ -427,7 +427,11 @@ extension MenuBarItemManager {
             // There is no item window list on macOS 27. A reorder keeps the synthetic
             // identifiers, so the signature also carries each item's position.
             let items = await MenuBarItem.getMenuBarItems(option: .activeSpace)
+            // The concealed items Ice only remembers are part of the list but never of the read,
+            // so they are added: without them, hiding a restarted application again changed
+            // nothing here and it stayed out of the Ice Bar (measured 2026-12-24).
             let signature = items.map { $0.windowID &+ UInt32(truncatingIfNeeded: Int($0.bounds.minX)) }
+                + (appState?.concealer27.concealedSignature(missingFrom: items) ?? [])
             if await cacheActor.cachedItemWindowIDs != signature {
                 await cacheItemsRegardless(signature)
             }

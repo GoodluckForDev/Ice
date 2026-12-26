@@ -24,6 +24,15 @@ struct RememberedItems27Tests {
         #expect(RememberedItems27.decode(RememberedItems27.encode(items)) == items)
     }
 
+    @Test("Remembered items follow an application to its new process")
+    func ownerAfterRestart() {
+        #expect(RememberedItems27.owner(remembered: [10], running: [10]) == 10)
+        #expect(RememberedItems27.owner(remembered: [10], running: [42]) == 42)
+        #expect(RememberedItems27.owner(remembered: [10], running: [42, 10]) == 10)
+        #expect(RememberedItems27.owner(remembered: [10], running: []) == nil)
+        #expect(RememberedItems27.owner(remembered: [], running: [42]) == 42)
+    }
+
     @Test("The signature ignores where an item is drawn")
     func signatureIgnoresPosition() {
         var moved = withTitle

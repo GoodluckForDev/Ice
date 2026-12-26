@@ -219,6 +219,15 @@ final class Concealer27: ObservableObject {
                         self?.reapplyWhileLaunching(bundleID: bundleID)
                     }
                 }
+                // Assessment mode shows only the applications on its allowlist, and that list is
+                // the ones running when it was made. `didLaunchApplicationNotification` is never
+                // posted for an application that lives in the menu bar alone (`LSUIElement`), so
+                // the item of one launched while Ice was hiding stayed off the bar until
+                // something unrelated brought the list up to date: ten seconds for ExpressVPN,
+                // and only because the clock was clicked (measured 2026-12-24 on macOS 27.2.1).
+                if !launched.isEmpty, self?.backend == .assessment {
+                    self?.update()
+                }
             }
         }
         observers.append(NotificationCenter.default.addObserver(
@@ -1109,8 +1118,8 @@ final class Concealer27: ObservableObject {
     /// Keeps the latest account of the items of every application that reported any.
     ///
     /// An application that reports nothing keeps the account it had: that is the concealed one
-    /// whose items are to be remembered. One whose process is gone is forgotten, so a restarted
-    /// application is never remembered by the identifiers of the process it replaced.
+    /// whose items are to be remembered. One that is restarted keeps it too, under its new
+    /// process (see ``RememberedItemStore27``).
     private func remember(items: [MenuBarItem]) {
         rememberedItemStore.remember(items)
     }
@@ -1133,6 +1142,15 @@ final class Concealer27: ObservableObject {
     /// The remembered items of the concealed applications that this read has no account of.
     private func concealedItemsMissing(from items: [MenuBarItem]) -> [MenuBarItem] {
         rememberedItemStore.items(ofConcealed: concealedBundleIDs, missingFrom: items)
+    }
+
+    /// Identifies the concealed items a read has no account of, and the processes that own them,
+    /// so that a change in either rebuilds the cache.
+    func concealedSignature(missingFrom items: [MenuBarItem]) -> [CGWindowID] {
+        rememberedItemStore.settleOwners()
+        return concealedItemsMissing(from: items)
+            .map { $0.windowID &+ UInt32(truncatingIfNeeded: $0.ownerPID) }
+            .sorted()
     }
 
     // MARK: Private

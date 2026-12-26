@@ -26,6 +26,15 @@ struct RememberedItem27: Equatable {
 /// a dictionary of bundle identifier to an array of records, each with `tag`, `windowID` as
 /// a number, `x`, `y`, `width`, `height`, and `title` when there is one.
 enum RememberedItems27 {
+    /// The process an application's remembered items belong to now, or `nil` while it is not
+    /// running.
+    ///
+    /// The items outlive the process: their identifiers are made from the bundle identifier (see
+    /// ``SyntheticWindowID27``), so only the owner changes when an application is restarted.
+    static func owner(remembered: [Int32], running: [Int32]) -> Int32? {
+        remembered.first(where: running.contains) ?? running.first
+    }
+
     private enum Key {
         static let tag = "tag"
         static let windowID = "windowID"
