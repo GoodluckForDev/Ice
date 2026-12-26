@@ -160,6 +160,12 @@ enum MenuBarItemProvider27 {
         }
     }
 
+    /// Where an element of MenuBarAgent's is right now, rather than at the last read.
+    static func liveFrame(of element: AXUIElement) -> CGRect? {
+        AXUIElementSetMessagingTimeout(element, 0.1)
+        return frame(of: element)
+    }
+
     /// The Accessibility element of the system item with the given identifier, from the last read.
     ///
     /// Control Centre's is `com.apple.menuextra.controlcenter` (measured on macOS 27.0, alongside
@@ -276,6 +282,7 @@ enum MenuBarItemProvider27 {
             + runningApplications.filter { $0.bundleIdentifier != menuBarAgentBundleID }
         let now = ProcessInfo.processInfo.systemUptime
         scanSchedule.retain(running: Set(applications.map(\.processIdentifier)))
+        let hiddenPIDs = lock.withLock { concealedPIDs }
 
         for app in applications {
             guard let bundleID = app.bundleIdentifier else {
@@ -288,6 +295,9 @@ enum MenuBarItemProvider27 {
             } else if let scheduled = scanSchedule.timeout(for: pid, now: now) {
                 timeout = scheduled
             } else {
+                if hiddenPIDs.contains(pid) {
+                    logger.debug("Item scan: \(bundleID, privacy: .public) skipped, it timed out before")
+                }
                 continue
             }
             let application = AXUIElementCreateApplication(pid)
@@ -296,6 +306,11 @@ enum MenuBarItemProvider27 {
             let result = AXUIElementCopyAttributeValue(application, kAXExtrasMenuBarAttribute as CFString, &barValue)
             if pid != ownPID {
                 scanSchedule.record(pid: pid, timedOut: result == .cannotComplete, now: now)
+            }
+            // A hidden application whose items cannot be read is missing from the Ice Bar, so
+            // the reason is worth having in the log.
+            if result != .success, hiddenPIDs.contains(pid) {
+                logger.debug("Item scan: \(bundleID, privacy: .public) gave no items, error \(result.rawValue, privacy: .public)")
             }
             guard
                 result == .success,
@@ -335,18 +350,16 @@ enum MenuBarItemProvider27 {
                 ))
             }
             if bundleID == menuBarAgentBundleID {
-                // MenuBarAgent's window on the display whose bar is not active holds every item
-                // drawn there, not only the system ones, so taking them all made Ice treat any
-                // click as a click on a system item and lift concealment for it. The system
-                // items are the rightmost group, and the clock is the widest of them: keep the
-                // items within the span they occupy (measured on macOS 27.0: 237 points from the
-                // leftmost of them to the clock's right edge).
+                // MenuBarAgent's window holds every item drawn on its display, not only the system
+                // ones, so taking them all made Ice treat any click as a click on a system item
+                // and lift concealment for it. See `ClockBridgeZone27.systemItemFrames`.
                 // Each window is one display's bar, and what it lists belongs to that bar: an
                 // item's frame where it is drawn, and an entry with no geometry on the other
                 // display. So the windows are read one at a time, and a display is taken from the
                 // window's own frame — an entry with no geometry would otherwise be filed under
                 // whichever display happens to contain the origin.
                 var framesByDisplay = [CGDirectDisplayID: [CGRect]]()
+                var barEntriesByDisplay = [CGDirectDisplayID: [ClockBridgeZone27.Entry]]()
                 var entriesByDisplay = [CGDirectDisplayID: Int]()
                 var indicatorsByDisplay = [CGDirectDisplayID: OverflowIndicator]()
                 for window in elements(application, kAXWindowsAttribute) ?? [] {
@@ -362,9 +375,14 @@ enum MenuBarItemProvider27 {
                     let windowChildren = elements(window, kAXChildrenAttribute) ?? []
                     // An entry the bar lists without geometry answers no position at all, so a
                     // missing frame is kept as an empty one: the entry is what counts.
-                    let childFrames = windowChildren.map { child in
-                        frame(of: elements(child, kAXChildrenAttribute)?.first ?? child) ?? .zero
+                    let barEntries = windowChildren.map { child in
+                        let element = elements(child, kAXChildrenAttribute)?.first ?? child
+                        return ClockBridgeZone27.Entry(
+                            frame: frame(of: element) ?? .zero,
+                            isButton: string(element, kAXRoleAttribute) == kAXButtonRole
+                        )
                     }
+                    let childFrames = barEntries.map(\.frame)
                     for indicator in windowChildren {
                         let identifier = string(indicator, kAXIdentifierAttribute)
                         guard
@@ -382,6 +400,7 @@ enum MenuBarItemProvider27 {
                     // Added to, not replaced: one window per display is what macOS 27.0 has, but
                     // a second one would otherwise take the first one's entries away with it.
                     framesByDisplay[display, default: []].append(contentsOf: childFrames)
+                    barEntriesByDisplay[display, default: []].append(contentsOf: barEntries)
                     guard let clock = childFrames.max(by: { $0.width < $1.width }), clock.width > 80 else {
                         continue
                     }
@@ -391,11 +410,11 @@ enum MenuBarItemProvider27 {
                         systemItemFrames: systemFrames
                     )
                 }
-                let perDisplay = framesByDisplay.compactMapValues { frames -> [CGRect]? in
-                    guard let clock = frames.max(by: { $0.width < $1.width }), clock.width > 80 else {
+                let perDisplay = barEntriesByDisplay.compactMapValues { entries -> [CGRect]? in
+                    guard entries.contains(where: { $0.frame.width > 80 }) else {
                         return nil
                     }
-                    return frames.filter { $0.width > 1 && $0.minX >= clock.minX - systemItemsSpan }
+                    return ClockBridgeZone27.systemItemFrames(entries: entries, span: systemItemsSpan)
                 }
                 lock.withLock {
                     lastSystemFramesByDisplay = perDisplay

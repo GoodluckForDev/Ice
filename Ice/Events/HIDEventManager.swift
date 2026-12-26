@@ -527,6 +527,14 @@ extension HIDEventManager {
         // fixed second and a half, which is what made every hidden item flash into view.
         let systemItem = MenuBarItemProvider27.systemItem(at: location)
         let mayOpenFromPress = systemItem.map { !Self.systemItemsIgnoringPress.contains($0.identifier) } ?? false
+        let itemFrame = systemItem.flatMap { MenuBarItemProvider27.liveFrame(of: $0.element) }
+        // The frames are those of the last read, and the bar may have moved since: expanding the
+        // system overflow shifts it. A click that now lands on something else needs no lift.
+        if let itemFrame, !itemFrame.insetBy(dx: -1, dy: -1).contains(location) {
+            Self.bridgeLogger.debug("Click bridge: the system item has moved away, click passed on")
+            Self.replayClick(at: location)
+            return
+        }
         Task {
             // A click that lands while a panel is up is the click that dismisses it, and
             // Escape dismisses it just as well — with no lift of concealment at all. Lifting
@@ -570,12 +578,42 @@ extension HIDEventManager {
             // the replay, so the click is as quick as the release allows.
             let bridgeStarted = ProcessInfo.processInfo.systemUptime
             Self.bridgeLogger.debug("Click bridge: holding the click, lifting concealment")
-            await concealer.suspendReleased(for: Self.clickRestoreDelay)
+            // The clock is always the last item and stays put. Any other may be pushed along by
+            // the items that come back, and the click has to follow it: Wi-Fi went from x=1138
+            // to x=1093, which left one of Stats' items under the click (measured 2026-12-24).
+            let mayMove = systemItem.map { $0.identifier != Self.clockIdentifier } ?? false
+            await concealer.suspendReleased(for: Self.clickRestoreDelay + (mayMove ? Self.itemMoveWait : .zero))
             let released = (ProcessInfo.processInfo.systemUptime - bridgeStarted) * 1000
-            Self.replayClick(at: location)
+            var target = location
+            if mayMove, let systemItem, let itemFrame {
+                target = await Self.location(location, following: systemItem.element, from: itemFrame)
+            }
+            Self.replayClick(at: target)
+            if target != location {
+                _ = CGWarpMouseCursorPosition(location)
+            }
             Self.itemShowingPanel = systemItem?.identifier
             Self.bridgeLogger.debug("Click bridge: lifted in \(released, privacy: .public) ms, click replayed")
         }
+    }
+
+    private static let clockIdentifier = "com.apple.menuextra.clock"
+
+    /// How long Ice watches for a system item to move once concealment is lifted. MenuBarAgent
+    /// lays the bar out about 50 ms after the lift (measured 2026-12-24 on macOS 27.2.1).
+    private static let itemMoveWait = Duration.milliseconds(100)
+
+    /// Where a click belongs once the system item it was meant for has moved.
+    @available(macOS 27.0, *)
+    private static func location(_ location: CGPoint, following element: AXUIElement, from frame: CGRect) async -> CGPoint {
+        let deadline = ContinuousClock.now + itemMoveWait
+        while ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+            if let current = MenuBarItemProvider27.liveFrame(of: element), abs(current.minX - frame.minX) > 1 {
+                return CGPoint(x: location.x + current.minX - frame.minX, y: location.y)
+            }
+        }
+        return location
     }
 
     /// How long concealment stays lifted around a replayed click.
